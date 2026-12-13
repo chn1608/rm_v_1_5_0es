@@ -1,0 +1,27 @@
+# Build outputs
+/build/
+**/build/
+**/__pycache__/
+*.py[cod]
+*.o
+*.axf
+*.map
+*.lst
+*.crf
+*.d
+
+# Keil per-user state
+*.uvguix.*
+*.uvoptx.bak
+MDK-ARM/*.uvguix.*
+
+# Android local state
+android/build/
+android/debug.keystore
+local.properties
+
+# Local machine state
+.env
+.vscode/
+Thumbs.db
+desktop.ini
