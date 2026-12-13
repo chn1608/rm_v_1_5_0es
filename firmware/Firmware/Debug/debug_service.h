@@ -1,0 +1,73 @@
+#ifndef CHEN_DEBUG_DEBUG_SERVICE_H
+#define CHEN_DEBUG_DEBUG_SERVICE_H
+#include <stdbool.h>
+#include <stdint.h>
+#include "params.h"
+#include "protocol.h"
+#include "safety.h"
+#include "snapshot.h"
+
+/* Protocol application layer, V1.5.0ES.
+ *
+ * Task model: only the control task may change motion, authority or the power
+ * request. The service is therefore split.
+ *
+ *   debug_inline()  read-only commands (status, health, version, faults, product,
+ *                   IMU, param read, ping) answered by the communication task
+ *                   from the published snapshot. No shared state is written.
+ *   debug_apply()   state changing commands (arm, disarm, stop, motion, servo,
+ *                   param set/save) applied by the control task with the real
+ *                   safety inputs it gathered that tick.
+ *
+ * The caller applies parameter changes to the running controllers after
+ * debug_apply() reports a changed revision (see debug_revision()).
+ *
+ * Permission matrix (see docs/PROTOCOL.md):
+ *
+ *   source        status/health/version   param get   param set      arm/motion   servo
+ *   OWNER_PC      yes                     yes         runtime only   no           no
+ *   OWNER_BLE     yes                     yes         no             yes          yes
+ *   OWNER_LOCAL   yes                     yes         maintenance    yes          yes
+ */
+typedef struct {
+    Params *params;
+    Safety *safety;
+    Snapshot *snapshot;
+    uint8_t version_major;
+    uint8_t version_minor;
+    uint8_t version_patch;
+    bool maintenance;        /* local maintenance authority (LCD settings page) */
+    uint32_t handled;
+    uint32_t denied;
+    uint32_t bad_length;
+} DebugService;
+
+void debug_init(DebugService *svc, Params *params, Safety *safety, Snapshot *snapshot);
+
+/* True when the command may be answered directly from the snapshot. */
+bool debug_is_inline(uint8_t type);
+void debug_inline(DebugService *svc, Owner source, const Frame *request, Frame *reply);
+
+/* Applies a state changing command. `inputs` and `now` come from the control
+ * task, so authority decisions see the same measurements the safety step used. */
+void debug_apply(DebugService *svc, Owner source, const Frame *request,
+                 const SafetyInputs *inputs, uint32_t now, Frame *reply);
+
+/* True when this command mutates parameters (the caller re-applies them). */
+bool debug_changes_params(uint8_t type);
+
+void debug_nak(Frame *reply, uint16_t sequence, uint8_t reason);
+
+/* ACK/NAK reason codes, shared with the PC and Android clients. */
+enum {
+    ACK_OK = 0,
+    ACK_DENIED = 1,
+    ACK_RANGE = 2,
+    ACK_UNKNOWN = 3,
+    ACK_LENGTH = 4,
+    ACK_NOT_ARMED = 5,
+    ACK_STATE = 6,
+    ACK_REENABLE = 7
+};
+
+#endif

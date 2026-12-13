@@ -1,0 +1,964 @@
+/* chen_bot_v1_5_0es application core.
+ *
+ * Task layout (V1.5.0ES §3.3):
+ *   control    5 ms   request apply, safety step, motion shaping, output, snapshot
+ *   comm       5 ms   PC and BLE receive, read-only replies, reply transmit
+ *   hmi       20 ms   five-way key scan, local authority, one display band per tick
+ *   telemetry 50 ms   periodic status frame to the PC link
+ *   diag       1 s    stack watermarks, health mask, boot bookkeeping
+ *
+ * Ownership rules:
+ *   - the control task is the only writer of the safety state, the actuator
+ *     outputs and the shared snapshot
+ *   - the communication task never mutates motion state; it forwards requests
+ *     through a ring and answers read-only commands from the snapshot
+ *   - STOP is latched out of band: it never waits for a ring slot and is accepted
+ *     from every source
+ *   - a request carries the session that was current when it arrived and a
+ *     timestamp, so a queued command cannot enter a new session or outlive its
+ *     own validity window
+ */
+#include "app.h"
+#include "board.h"
+#include "board_config.h"
+#include "chassis.h"
+#include "debug_service.h"
+#include "features.h"
+#include "faults.h"
+#include "hmi.h"
+#include "imu.h"
+#include "keys.h"
+#include "lcd.h"
+#include "param_store.h"
+#include "product.h"
+#include "profile.h"
+#include "protocol.h"
+#include "servo_ctrl.h"
+#include "speed_loop.h"
+#include "version.h"
+
+#include "stm32h7xx_hal.h"
+#include "FreeRTOS.h"
+#include "task.h"
+
+#include <string.h>
+
+#define REQ_RING CHEN_REQUEST_RING
+#define REP_RING CHEN_REPLY_RING
+#define REQ_PAYLOAD 8u
+
+#define HEALTH_ALL (SNAP_HEALTH_CONTROL | SNAP_HEALTH_COMM | SNAP_HEALTH_HMI | \
+                    SNAP_HEALTH_TELEMETRY | SNAP_HEALTH_DIAG)
+
+typedef struct {
+    uint8_t source;          /* Owner */
+    uint8_t type;
+    uint8_t length;
+    uint16_t sequence;
+    uint32_t epoch;          /* safety session at arrival */
+    uint32_t t_ms;           /* arrival time */
+    uint8_t payload[REQ_PAYLOAD];
+} Request;
+
+typedef struct {
+    uint8_t target;          /* 0 = PC link, 1 = BLE link */
+    uint8_t length;
+    uint8_t wire[PROTOCOL_FRAME_MAX];
+} ReplySlot;
+
+enum { LINK_PC = 0, LINK_BLE = 1 };
+
+static struct {
+    Devices devices;
+    Params params;
+    Safety safety;
+    Snapshot snapshot;
+    DebugService debug;
+
+    Chassis chassis;
+    SpeedLoop speed[2];
+    ServoCtrl servo;
+    Hmi hmi;
+    KeyFilter keys;
+    volatile uint8_t key_events[4];
+    volatile uint8_t key_head, key_tail;
+    bool panel_ready;
+    bool backlight;
+
+    Transport pc;
+    Transport ble;
+    Parser pc_parser;
+    Parser ble_parser;
+    uint32_t last_pc_rx_ms;
+    uint32_t last_ble_rx_ms;
+    bool pc_ready;
+    bool ble_ready;
+
+    Request requests[REQ_RING];
+    volatile unsigned req_head, req_tail;
+    ReplySlot replies[REP_RING];
+    volatile unsigned rep_head, rep_tail;
+
+    /* STOP latch: set by any task, consumed by the control task first thing. */
+    volatile bool stop_latch;
+
+    volatile uint32_t beat[5];
+    volatile uint8_t health_mask;
+    volatile uint16_t stack_min_free;
+
+    /* Encoder: per wheel accumulators and stall timers. */
+    int32_t rpm[2];
+    bool rpm_valid[2];
+    uint32_t enc_still_ms[2];
+    bool speed_loop_on;
+
+    /* BMI088: presence and sample validity are separate facts. */
+    bool imu_ok;
+    bool imu_valid;
+    uint32_t imu_stamp_ms;
+    uint16_t imu_age_ms;
+    int16_t imu_accel[3];
+    int16_t imu_gyro[3];
+    int16_t imu_temp_centi;
+
+    bool reen_level;
+    uint32_t reen_since_ms;
+    bool reen_ready;
+
+    uint16_t local_seq;
+    uint16_t local_pulse;
+
+    StaticTask_t control_tcb, comm_tcb, hmi_tcb, telemetry_tcb, diag_tcb;
+    StackType_t control_stack[CHEN_STACK_CONTROL];
+    StackType_t comm_stack[CHEN_STACK_COMM];
+    StackType_t hmi_stack[CHEN_STACK_HMI];
+    StackType_t telemetry_stack[CHEN_STACK_TELEMETRY];
+    StackType_t diag_stack[CHEN_STACK_DIAG];
+    TaskHandle_t handle_control, handle_comm, handle_hmi, handle_telemetry, handle_diag;
+    volatile uint32_t loop_max_us;
+    uint32_t boot_healthy_ms;
+} app;
+
+/* ------------------------------------------------------------- snapshot IO */
+
+void app_snapshot(Snapshot *out)
+{
+    taskENTER_CRITICAL();
+    *out = app.snapshot;
+    taskEXIT_CRITICAL();
+}
+
+Safety *app_safety(void) { return &app.safety; }
+Params *app_params(void) { return &app.params; }
+
+static void publish(const Snapshot *s)
+{
+    taskENTER_CRITICAL();
+    app.snapshot = *s;
+    taskEXIT_CRITICAL();
+}
+
+static void heartbeat(unsigned index, uint32_t now)
+{
+    app.beat[index] = now;
+}
+
+static bool link_recent(uint32_t last_ms, uint32_t now, uint32_t window_ms)
+{
+    return last_ms != 0u && now - last_ms < window_ms;
+}
+
+/* ----------------------------------------------------------- request rings */
+
+static bool push_request(uint8_t source, uint8_t type, uint16_t sequence,
+                         const uint8_t *payload, uint8_t length, uint32_t epoch,
+                         uint32_t now)
+{
+    if (length > REQ_PAYLOAD) return false;
+    bool ok = false;
+    taskENTER_CRITICAL();
+    const unsigned next = (app.req_head + 1u) % REQ_RING;
+    if (next != app.req_tail) {
+        Request *slot = &app.requests[app.req_head];
+        slot->source = source;
+        slot->type = type;
+        slot->length = length;
+        slot->sequence = sequence;
+        slot->epoch = epoch;
+        slot->t_ms = now;
+        if (length != 0u) memcpy(slot->payload, payload, length);
+        app.req_head = next;
+        ok = true;
+    }
+    taskEXIT_CRITICAL();
+    return ok;
+}
+
+static bool pop_request(Request *out)
+{
+    bool ok = false;
+    taskENTER_CRITICAL();
+    if (app.req_tail != app.req_head) {
+        *out = app.requests[app.req_tail];
+        app.req_tail = (app.req_tail + 1u) % REQ_RING;
+        ok = true;
+    }
+    taskEXIT_CRITICAL();
+    return ok;
+}
+
+static void push_reply(uint8_t target, const Frame *reply)
+{
+    uint8_t wire[PROTOCOL_FRAME_MAX];
+    const size_t size = protocol_encode(reply, wire, sizeof(wire));
+    if (size == 0u) return;
+    taskENTER_CRITICAL();
+    const unsigned next = (app.rep_head + 1u) % REP_RING;
+    if (next != app.rep_tail) {
+        ReplySlot *slot = &app.replies[app.rep_head];
+        slot->target = target;
+        slot->length = (uint8_t)size;
+        memcpy(slot->wire, wire, size);
+        app.rep_head = next;
+    } else {
+        ++app.snapshot.dropped_tx;
+    }
+    taskEXIT_CRITICAL();
+}
+
+static void drain_replies(void)
+{
+    for (;;) {
+        ReplySlot slot;
+        bool have = false;
+        taskENTER_CRITICAL();
+        if (app.rep_tail != app.rep_head) {
+            slot = app.replies[app.rep_tail];
+            app.rep_tail = (app.rep_tail + 1u) % REP_RING;
+            have = true;
+        }
+        taskEXIT_CRITICAL();
+        if (!have) return;
+
+        Transport *link = slot.target == LINK_PC ? &app.pc : &app.ble;
+        if (link->write == NULL) continue;
+        if (link->write(link->context, slot.wire, slot.length) != DEV_OK) {
+            taskENTER_CRITICAL();
+            ++app.snapshot.dropped_tx;
+            taskEXIT_CRITICAL();
+        }
+    }
+}
+
+/* ---------------------------------------------------------------- dispatch */
+
+static void on_frame(void *context, const Frame *request)
+{
+    const Owner source = (Owner)(uintptr_t)context;
+    const uint32_t now = HAL_GetTick();
+
+    if (source == OWNER_PC) app.last_pc_rx_ms = now;
+    else if (source == OWNER_BLE) app.last_ble_rx_ms = now;
+
+    /* STOP and DISARM are latched here and consumed by the control task before
+     * anything else. They do not depend on ring space or on the sender being the
+     * current owner: stopping is always allowed. */
+    if (request->type == MSG_STOP || request->type == MSG_DISARM) {
+        app.stop_latch = true;
+        Frame reply;
+        memset(&reply, 0, sizeof(reply));
+        reply.type = MSG_ACK;
+        reply.sequence = request->sequence;
+        reply.length = 5u;
+        reply.payload[0] = 0u;                        /* ACK_OK */
+        protocol_put_u32(reply.payload + 1, 0u);
+        push_reply(source == OWNER_PC ? LINK_PC : LINK_BLE, &reply);
+        return;
+    }
+
+    if (debug_is_inline(request->type)) {
+        Frame reply;
+        debug_inline(&app.debug, source, request, &reply);
+        push_reply(source == OWNER_PC ? LINK_PC : LINK_BLE, &reply);
+        return;
+    }
+
+    if (request->length > REQ_PAYLOAD) {
+        Frame reply;
+        debug_nak(&reply, request->sequence, ACK_LENGTH);
+        push_reply(source == OWNER_PC ? LINK_PC : LINK_BLE, &reply);
+        return;
+    }
+
+    /* The epoch is read without a lock: a torn value only costs a rejected
+     * request, and the control task re-checks the session anyway. */
+    if (!push_request((uint8_t)source, request->type, request->sequence,
+                      request->payload, request->length, app.safety.session, now)) {
+        Frame reply;
+        debug_nak(&reply, request->sequence, ACK_STATE);
+        push_reply(source == OWNER_PC ? LINK_PC : LINK_BLE, &reply);
+    }
+}
+
+static void pump(Transport *link, Parser *parser, Owner source, uint32_t now)
+{
+    if (link->read == NULL) return;
+    uint8_t buffer[64];
+    unsigned used = 0u;
+    const DeviceResult result = link->read(link->context, buffer, sizeof(buffer), &used);
+    if (result == DEV_IO) {
+        protocol_parser_reset(parser);
+        ++app.snapshot.crc_errors;
+        return;
+    }
+    if (result != DEV_OK || used == 0u) return;
+
+    void *context = (void *)(uintptr_t)source;
+    for (unsigned i = 0; i < used; ++i) protocol_feed(parser, buffer[i], now, on_frame, context);
+}
+
+/* ----------------------------------------------------------------- control */
+
+static bool reenable_press(uint32_t now)
+{
+    const bool level = board_reenable_pressed();
+    if (!level) {
+        app.reen_level = false;
+        app.reen_ready = false;
+        app.reen_since_ms = 0u;
+        return false;
+    }
+    if (!app.reen_level) {
+        app.reen_level = true;
+        app.reen_ready = false;
+        app.reen_since_ms = now;
+    }
+    if (!app.reen_ready && now - app.reen_since_ms >= BOARD_REENABLE_DEBOUNCE_MS) {
+        app.reen_ready = true;
+        return true;
+    }
+    return false;
+}
+
+static SafetyInputs gather_inputs(uint32_t now)
+{
+    SafetyInputs in = {0};
+    in.interlocks_valid = true;
+
+    uint32_t link_window = (uint32_t)app.params.value[PARAM_LINK_TIMEOUT_MS];
+    if (link_window < CHEN_LINK_DEGRADE_MS) link_window = CHEN_LINK_DEGRADE_MS;
+    in.ble_connected = app.ble_ready;
+    in.ble_link = app.ble_ready && link_recent(app.last_ble_rx_ms, now, link_window);
+
+#if CHEN_FEATURE_ESTOP_INPUT
+    /* The ES bench has the LA38 chain wired; the contact is required. There is
+     * no "bench ignores the e-stop" build any more: a missing safety input
+     * forbids motion instead of being skipped. */
+    if (CHEN_PROFILE == CHEN_ES || CHEN_PROFILE == CHEN_RUN) {
+        in.estop_monitored = true;
+        in.estop = !board_estop_healthy();
+    }
+#endif
+    return in;
+}
+
+static void encoder_update(void)
+{
+    for (unsigned wheel = 0; wheel < 2u; ++wheel) {
+        Reading rpm = {0, 0, DATA_ABSENT, false};
+        if (app.devices.speed != NULL &&
+            app.devices.speed(app.devices.context, wheel, &rpm) == DEV_OK) {
+            app.rpm[wheel] = rpm.value;
+            app.rpm_valid[wheel] = rpm.valid;
+        } else {
+            app.rpm[wheel] = 0;
+            app.rpm_valid[wheel] = false;
+        }
+    }
+}
+
+/* Per wheel: a wheel that is commanded hard and reports zero counts for a second
+ * is jammed or unplugged. The timer starts from the arm moment so the first
+ * moments of a spin-up do not count. */
+static void encoder_watch(uint32_t now, int16_t left, int16_t right)
+{
+    if (!board_encoder_ready()) return;
+    const bool armed = safety_active(&app.safety);
+    const bool settled = armed && now - app.safety.last_arm_ms > 300u;
+    const int16_t out[2] = {left, right};
+
+    for (unsigned wheel = 0; wheel < 2u; ++wheel) {
+        const int16_t magnitude = (int16_t)(out[wheel] < 0 ? -out[wheel] : out[wheel]);
+        const bool driving = settled && magnitude >= 500;
+        if (driving && app.rpm[wheel] == 0) {
+            if (app.enc_still_ms[wheel] == 0u) app.enc_still_ms[wheel] = now;
+            else if (now - app.enc_still_ms[wheel] >= 1000u) {
+                safety_soft_fault(&app.safety, FAULT_ENCODER);
+                app.enc_still_ms[wheel] = 0u;
+            }
+        } else {
+            app.enc_still_ms[wheel] = 0u;
+        }
+    }
+}
+
+/* Parameters are applied here, not only at boot: a PARAM_SET must reach the
+ * running controllers or the write is a lie. */
+static void apply_params(void)
+{
+    const int32_t limit = app.params.value[PARAM_MOTOR_LIMIT];
+    chassis_init(&app.chassis, (int16_t)limit,
+                 (uint16_t)app.params.value[PARAM_MOTOR_RAMP],
+                 (uint16_t)app.params.value[PARAM_REVERSAL_TICKS]);
+    chassis_configure_stall(&app.chassis, (uint16_t)app.params.value[PARAM_STALL_PWM],
+                            (uint16_t)app.params.value[PARAM_STALL_MS], 0u, 0u);
+
+    const ServoCal cal = {
+        .min_mdeg = BOARD_SERVO_MIN_MDEG,
+        .center_mdeg = BOARD_SERVO_CENTER_MDEG,
+        .max_mdeg = BOARD_SERVO_MAX_MDEG,
+        .min_us = (uint16_t)app.params.value[PARAM_SERVO_MIN_US],
+        .center_us = (uint16_t)app.params.value[PARAM_SERVO_CENTER_US],
+        .max_us = (uint16_t)app.params.value[PARAM_SERVO_MAX_US],
+    };
+    (void)servo_init(&app.servo, &cal, (uint16_t)app.params.value[PARAM_SERVO_SLEW_US]);
+
+    app.speed_loop_on = app.params.value[PARAM_SPEED_LOOP] != 0;
+    for (unsigned wheel = 0; wheel < 2u; ++wheel) {
+        speed_loop_init(&app.speed[wheel], app.speed_loop_on,
+                        app.params.value[PARAM_MOTOR_MAX_RPM], (int16_t)limit,
+                        app.params.value[PARAM_PID_KP], app.params.value[PARAM_PID_KI],
+                        app.params.value[PARAM_PID_KD]);
+    }
+
+    (void)board_analog_set_cal(0u, app.params.value[PARAM_VIN_GAIN_MILLI],
+                               app.params.value[PARAM_VIN_OFFSET_MV]);
+    safety_set_timeouts(&app.safety, (uint16_t)app.params.value[PARAM_MOTION_TIMEOUT_MS],
+                        (uint16_t)app.params.value[PARAM_SERVO_TIMEOUT_MS]);
+}
+
+static void imu_update(uint32_t now)
+{
+    if (now - app.imu_stamp_ms < CHEN_TELEMETRY_PERIOD_MS) {
+        app.imu_age_ms = (uint16_t)(now - app.imu_stamp_ms);
+        return;
+    }
+    app.imu_stamp_ms = now;
+    app.imu_age_ms = 0u;
+
+    BoardImu sample;
+    memset(&sample, 0, sizeof(sample));
+    if (board_imu_read(&sample) && sample.valid) {
+        for (unsigned axis = 0; axis < 3u; ++axis) {
+            app.imu_accel[axis] = sample.accel[axis];
+            app.imu_gyro[axis] = sample.gyro[axis];
+        }
+        app.imu_temp_centi = sample.temp_centi;
+        app.imu_valid = true;
+    } else {
+        /* Never keep the previous sample flagged as valid: the caller must be
+         * able to tell "no fresh data" from "the value is zero". */
+        app.imu_valid = false;
+        memset(app.imu_accel, 0, sizeof(app.imu_accel));
+        memset(app.imu_gyro, 0, sizeof(app.imu_gyro));
+        app.imu_temp_centi = 0;
+    }
+}
+
+static void control_step(uint32_t now)
+{
+    heartbeat(0u, now);
+    board_analog_refresh();
+
+    Snapshot snap = app.snapshot;
+    snap.now_ms = now;
+    snap.uptime_s = now / 1000u;
+    snap.battery_mv = (Reading){0, now, DATA_ABSENT, false};
+    snap.vin_mv = (Reading){0, now, DATA_ABSENT, false};
+    if (app.devices.voltage != NULL) {
+        Reading vin = {0, now, DATA_ABSENT, false};
+        if (app.devices.voltage(app.devices.context, 0u, &vin) == DEV_OK) snap.vin_mv = vin;
+    }
+
+    uint16_t key_raw = 0u;
+    snap.key_valid = board_analog_key(&key_raw);
+    snap.key_raw = key_raw;
+    if (snap.key_valid) {
+        Key event = KEY_NONE;
+        if (key_update(&app.keys, key_classify_raw(key_raw), now, &event) &&
+            event >= KEY_CENTER && event <= KEY_DOWN) {
+            const uint8_t next = (uint8_t)((app.key_head + 1u) % 4u);
+            taskENTER_CRITICAL();
+            if (next != app.key_tail) {
+                app.key_events[app.key_head] = (uint8_t)event;
+                app.key_head = next;
+            }
+            taskEXIT_CRITICAL();
+        }
+    }
+
+    encoder_update();
+    imu_update(now);
+
+    if (reenable_press(now)) {
+        const SafetyInputs probe = gather_inputs(now);
+        if (safety_reenable(&app.safety, !probe.estop, probe.interlocks_valid, now)) {
+            chassis_stall_release(&app.chassis, now);
+            app.enc_still_ms[0] = 0u;
+            app.enc_still_ms[1] = 0u;
+        }
+    }
+
+    SafetyInputs in = gather_inputs(now);
+
+    /* STOP first, out of band, before any queued command is looked at. */
+    if (app.stop_latch) {
+        app.stop_latch = false;
+        safety_stop(&app.safety);
+        app.stop_latch = false;
+    }
+
+    safety_step(&app.safety, in, now);
+
+    const uint32_t revision_before = app.params.revision;
+    Request req;
+    while (pop_request(&req)) {
+        Frame frame = {0};
+        frame.type = req.type;
+        frame.length = req.length;
+        frame.sequence = req.sequence;
+        memcpy(frame.payload, req.payload, req.length);
+
+        /* Reject commands that belong to an older session or that waited longer
+         * than their own validity window. */
+        const bool motion_cmd = req.type == MSG_MOTION || req.type == MSG_SERVO;
+        const bool stale_epoch = motion_cmd && req.epoch != app.safety.session;
+        const bool stale_time = motion_cmd &&
+                                now - req.t_ms > CHEN_REQUEST_MAX_AGE_MS;
+
+        Frame reply;
+        if (stale_epoch || stale_time) {
+            debug_nak(&reply, req.sequence, ACK_STATE);
+        } else {
+            /* A save rewrites one flash word group and must not run while the
+             * power stage is live; the request is only accepted when the machine
+             * is already disarmed, so cutting power here cannot interrupt motion. */
+            if (req.type == MSG_PARAM_SAVE && !safety_active(&app.safety)) {
+                board_motor_enable(false);
+                board_power_cut_now();
+            }
+            debug_apply(&app.debug, (Owner)req.source, &frame, &in, now, &reply);
+        }
+        push_reply(req.source == (uint8_t)OWNER_PC ? LINK_PC : LINK_BLE, &reply);
+        safety_step(&app.safety, in, now);
+    }
+    if (app.params.revision != revision_before) {
+        apply_params();
+    }
+
+    /* Steering: hold the centre pulse until the servo rail is actually
+     * commanded up, so closing K2 never makes the wheels twitch. */
+    const bool power_commanded = board_power_ready();
+    int32_t servo_mdeg = BOARD_SERVO_CENTER_MDEG;
+    if (power_commanded && app.safety.servo_us != 0u) {
+        const int32_t offset = (int32_t)app.safety.servo_us - (int32_t)BOARD_SERVO_CENTER_US;
+        servo_mdeg = offset * 180000 / (int32_t)(BOARD_SERVO_MAX_US - BOARD_SERVO_MIN_US);
+    }
+    (void)servo_target(&app.servo, servo_mdeg);
+    servo_step(&app.servo);
+    const uint16_t pulse = servo_output_us(&app.servo);
+
+    bool armed = safety_active(&app.safety) && CHEN_REAL_OUTPUTS;
+    if (!armed) {
+        /* Hard stop, not a ramp: a fault must never leave a decaying command. */
+        (void)chassis_set_wheels_at(&app.chassis, 0, 0, false, now);
+    } else {
+        int16_t target_left = app.safety.left;
+        int16_t target_right = app.safety.right;
+        target_left = speed_loop_step(&app.speed[0], target_left, app.rpm[0],
+                                      app.rpm_valid[0], CHEN_CONTROL_PERIOD_MS);
+        target_right = speed_loop_step(&app.speed[1], target_right, app.rpm[1],
+                                       app.rpm_valid[1], CHEN_CONTROL_PERIOD_MS);
+        (void)chassis_set_wheels_at(&app.chassis, target_left, target_right, true, now);
+    }
+    const int16_t left = chassis_wheel(&app.chassis, 0u);
+    const int16_t right = chassis_wheel(&app.chassis, 1u);
+
+    /* Post-checks may trip a fault; if they do, the outputs are revoked in this
+     * same cycle, before anything is written to the bridge. */
+    if (chassis_stall_tripped(&app.chassis)) {
+        safety_soft_fault(&app.safety, FAULT_STALL);
+    }
+    encoder_watch(now, left, right);
+    armed = safety_active(&app.safety) && CHEN_REAL_OUTPUTS;
+    if (!armed) {
+        (void)chassis_set_wheels_at(&app.chassis, 0, 0, false, now);
+    }
+
+    /* Power stage: the request comes from the safety machine, never from a
+     * command frame. */
+    const bool want_power = safety_want_power(&app.safety);
+    if (app.devices.power != NULL) {
+        if (app.devices.power(app.devices.context, want_power) != DEV_OK && want_power) {
+            safety_trip(&app.safety, FAULT_DEVICE);
+        }
+    }
+    const bool power_ready = board_power_ready();
+    const bool motion_ok = armed && power_ready;
+
+    if (!motion_ok) board_motor_enable(false);
+    if (app.devices.motor != NULL) {
+        (void)app.devices.motor(app.devices.context, chassis_wheel(&app.chassis, 0u),
+                                chassis_wheel(&app.chassis, 1u));
+    }
+    board_motor_enable(motion_ok);
+    if (app.devices.servo != NULL && CHEN_REAL_OUTPUTS) {
+        (void)app.devices.servo(app.devices.context, pulse);
+    }
+
+    snap.state = app.safety.state;
+    snap.owner = app.safety.owner;
+    snap.faults = app.safety.faults;
+    snap.session = app.safety.session;
+    snap.arm_count = app.safety.arm_count;
+    snap.motion_permitted = app.safety.motion_permitted && motion_ok;
+    snap.left_cmd = app.safety.left;
+    snap.right_cmd = app.safety.right;
+    snap.left_out = chassis_wheel(&app.chassis, 0u);
+    snap.right_out = chassis_wheel(&app.chassis, 1u);
+    snap.servo_us = pulse;
+    snap.servo_mdeg = servo_command_mdeg(&app.servo);
+    snap.power_requested = power_ready || board_power_closed();
+    snap.power_verified = false;          /* no contact feedback on this board */
+    snap.relay_cmd[0] = board_motor_enabled() || want_power;
+    snap.relay_cmd[1] = want_power;
+    snap.ble_link = in.ble_link;
+    snap.ble_pins = (uint8_t)((board_ble_linked() ? 0x01u : 0u) |
+                              (board_ble_sta() ? 0x02u : 0u));
+    snap.estop_active = in.estop_monitored ? in.estop : false;
+    snap.estop_monitored = in.estop_monitored;
+    snap.reenable_ok = app.safety.reenable_ok;
+    snap.encoder_ok = board_encoder_ready();
+    snap.speed_loop = app.speed_loop_on;
+    snap.nvm_ok = param_store_ok();
+    snap.iwdg_ok = board_iwdg_running();
+    snap.stall_ms = chassis_stall_ms(&app.chassis);
+    snap.link_stage = safety_link_stage(&app.safety);
+    snap.pc_link = app.pc_ready && link_recent(app.last_pc_rx_ms, now,
+                                               (uint32_t)app.params.value[PARAM_LINK_TIMEOUT_MS]);
+    snap.good_frames = app.pc_parser.good + app.ble_parser.good;
+    snap.bad_frames = app.pc_parser.bad + app.ble_parser.bad;
+    snap.timeouts = app.pc_parser.expired + app.ble_parser.expired;
+    snap.loop_max_us = app.loop_max_us;
+    snap.health_mask = app.health_mask;
+    snap.stack_min_free = app.stack_min_free;
+    snap.reset_cause = (uint8_t)board_reset_cause();
+    snap.boot_count = (uint16_t)board_boot_count();
+
+    for (unsigned wheel = 0; wheel < 2u; ++wheel) {
+        snap.wheel_rpm[wheel] = (Reading){app.rpm[wheel], now, DATA_MEASURED,
+                                          app.rpm_valid[wheel]};
+    }
+    snap.imu_ok = app.imu_ok;
+    snap.imu_valid = app.imu_valid;
+    snap.imu_age_ms = app.imu_age_ms;
+    snap.imu_temp_centi = app.imu_temp_centi;
+    for (unsigned axis = 0; axis < 3u; ++axis) {
+        snap.imu_accel[axis] = app.imu_accel[axis];
+        snap.imu_gyro[axis] = app.imu_gyro[axis];
+    }
+    publish(&snap);
+}
+
+/* -------------------------------------------------------------------- tasks */
+
+static void control_task(void *argument)
+{
+    (void)argument;
+    TickType_t tick = xTaskGetTickCount();
+    for (;;) {
+        const uint32_t start_cycles = board_cycles();
+        const uint32_t start = HAL_GetTick();
+        control_step(start);
+        const uint32_t elapsed_us = board_cycles_to_us(board_cycles() - start_cycles);
+        if (elapsed_us > app.loop_max_us) app.loop_max_us = elapsed_us;
+
+        const uint32_t now = HAL_GetTick();
+        uint8_t mask = 0u;
+        if (now - app.beat[0] < CHEN_HEALTH_CONTROL_MS) mask |= SNAP_HEALTH_CONTROL;
+        if (now - app.beat[1] < CHEN_HEALTH_COMM_MS) mask |= SNAP_HEALTH_COMM;
+        if (now - app.beat[2] < CHEN_HEALTH_HMI_MS) mask |= SNAP_HEALTH_HMI;
+        if (now - app.beat[3] < CHEN_HEALTH_TELEMETRY_MS) mask |= SNAP_HEALTH_TELEMETRY;
+        if (now - app.beat[4] < CHEN_HEALTH_DIAG_MS) mask |= SNAP_HEALTH_DIAG;
+        app.health_mask = mask;
+        if (mask == HEALTH_ALL) {
+            board_iwdg_feed();
+        }
+        if (elapsed_us > CHEN_TASK_DEADLINE_MS * 1000u) {
+            safety_soft_fault(&app.safety, FAULT_OVERRUN);
+        }
+        vTaskDelayUntil(&tick, pdMS_TO_TICKS(CHEN_CONTROL_PERIOD_MS));
+    }
+}
+
+static void comm_task(void *argument)
+{
+    (void)argument;
+    TickType_t tick = xTaskGetTickCount();
+    for (;;) {
+        const uint32_t now = HAL_GetTick();
+        heartbeat(1u, now);
+        pump(&app.pc, &app.pc_parser, OWNER_PC, now);
+        pump(&app.ble, &app.ble_parser, OWNER_BLE, now);
+        drain_replies();
+        vTaskDelayUntil(&tick, pdMS_TO_TICKS(CHEN_COMM_PERIOD_MS));
+    }
+}
+
+static HmiValue value_of(int32_t value, bool valid)
+{
+    const HmiValue v = {value, valid};
+    return v;
+}
+
+static void fill_hmi(HmiSnapshot *out)
+{
+    Snapshot snap;
+    app_snapshot(&snap);
+    memset(out, 0, sizeof(*out));
+    out->fields[HMI_VIN_MV] = value_of(snap.vin_mv.value, snap.vin_mv.valid);
+    out->fields[HMI_BUS_MV] = value_of(0, false);          /* pack: not measurable */
+    out->fields[HMI_BLE_CONNECTED] = value_of(snap.ble_link ? 1 : 0, true);
+    out->fields[HMI_SYSTEM_STATE] = value_of((int32_t)snap.state, true);
+    out->fields[HMI_CONTROL_MODE] = value_of((int32_t)snap.owner, true);
+    out->fields[HMI_POWER_ENABLED] = value_of(snap.power_requested ? 1 : 0, true);
+    out->fields[HMI_ESTOP] = value_of(snap.estop_active ? 1 : 0, true);
+    out->fields[HMI_FAULT_CODE] = value_of((int32_t)snap.faults, true);
+    out->fields[HMI_MOTOR_CMD_L] = value_of(snap.left_cmd, true);
+    out->fields[HMI_MOTOR_CMD_R] = value_of(snap.right_cmd, true);
+    out->fields[HMI_MOTOR_PWM_L] = value_of(snap.left_out, true);
+    out->fields[HMI_MOTOR_PWM_R] = value_of(snap.right_out, true);
+    out->fields[HMI_MOTOR_RPM_L] = value_of(snap.wheel_rpm[0].value, snap.wheel_rpm[0].valid);
+    out->fields[HMI_MOTOR_RPM_R] = value_of(snap.wheel_rpm[1].value, snap.wheel_rpm[1].valid);
+    out->fields[HMI_SERVO_TARGET_MDEG] = value_of(snap.servo_mdeg, true);
+    out->fields[HMI_SERVO_PULSE_US] = value_of(snap.servo_us, true);
+    out->fields[HMI_PC_CONNECTED] = value_of(snap.pc_link ? 1 : 0, true);
+    out->fields[HMI_VALID_FRAMES] = value_of((int32_t)snap.good_frames, true);
+    out->fields[HMI_CRC_ERRORS] = value_of((int32_t)snap.bad_frames, true);
+    out->fields[HMI_COMM_TIMEOUTS] = value_of((int32_t)snap.timeouts, true);
+    out->fields[HMI_POWER_COMMAND] = value_of(snap.power_requested ? 1 : 0, true);
+    out->fields[HMI_CURRENT_MA] = value_of(0, false);
+    out->fields[HMI_RELAY_FEEDBACK] = value_of(0, false);   /* not fitted */
+    out->fields[HMI_K1_MV] = value_of(0, false);
+    out->fields[HMI_K2_MV] = value_of(0, false);
+    out->fields[HMI_IMU] = value_of(snap.imu_ok && snap.imu_valid ? 1 : 0, true);
+    out->fields[HMI_VERSION] = value_of(CHEN_FW_VERSION_CODE, true);
+    out->fields[HMI_UPTIME_S] = value_of((int32_t)snap.uptime_s, true);
+    out->fields[HMI_TASK_HEALTH] = value_of(snap.loop_max_us < CHEN_TASK_DEADLINE_MS * 1000u,
+                                            true);
+    out->fields[HMI_WATCHDOG] = value_of(board_iwdg_running() ? 1 : 0, true);
+    out->fields[HMI_RESET_CAUSE] = value_of((int32_t)snap.reset_cause, true);
+}
+
+static bool panel_blit(void *context, uint16_t x, uint16_t y, uint16_t w, uint16_t h,
+                       const uint8_t *pixels)
+{
+    (void)context;
+    return smoke_panel_blit565(x, y, w, h, pixels);
+}
+
+static void local_action(Key key)
+{
+    if (app.hmi.page == HMI_PAGE_MOTOR) {
+        if (key == KEY_CENTER) {
+            app.stop_latch = true;
+        } else if (key == KEY_UP || key == KEY_DOWN) {
+            const int16_t step = (int16_t)(key == KEY_UP ? BOARD_LOCAL_JOG_PERMILLE
+                                                         : -BOARD_LOCAL_JOG_PERMILLE);
+            uint8_t payload[4];
+            ++app.local_seq;
+            protocol_put_u16(payload, (uint16_t)step);
+            protocol_put_u16(payload + 2, (uint16_t)step);
+            (void)push_request((uint8_t)OWNER_LOCAL, MSG_MOTION, app.local_seq, payload, 4u,
+                               app.safety.session, HAL_GetTick());
+        }
+    } else if (app.hmi.page == HMI_PAGE_SERVO) {
+        int32_t pulse = (int32_t)app.local_pulse;
+        if (key == KEY_UP) pulse += BOARD_LOCAL_SERVO_STEP_US;
+        else if (key == KEY_DOWN) pulse -= BOARD_LOCAL_SERVO_STEP_US;
+        else if (key == KEY_CENTER) pulse = BOARD_SERVO_CENTER_US;
+        else return;
+        if (pulse < (int32_t)BOARD_SERVO_MIN_US) pulse = BOARD_SERVO_MIN_US;
+        if (pulse > (int32_t)BOARD_SERVO_MAX_US) pulse = BOARD_SERVO_MAX_US;
+        app.local_pulse = (uint16_t)pulse;
+        uint8_t payload[2];
+        protocol_put_u16(payload, (uint16_t)pulse);
+        (void)push_request((uint8_t)OWNER_LOCAL, MSG_SERVO, 0u, payload, 2u,
+                           app.safety.session, HAL_GetTick());
+    }
+}
+
+static void hmi_task(void *argument)
+{
+    (void)argument;
+    TickType_t tick = xTaskGetTickCount();
+    static const HmiDisplay display = {NULL, panel_blit};
+
+    for (;;) {
+        heartbeat(2u, HAL_GetTick());
+        if (!app.panel_ready) {
+            app.panel_ready = smoke_panel_init();
+            if (app.panel_ready) hmi_init(&app.hmi);
+        }
+        if (app.panel_ready) {
+            while (app.key_tail != app.key_head) {
+                Key event;
+                taskENTER_CRITICAL();
+                event = (Key)app.key_events[app.key_tail];
+                app.key_tail = (uint8_t)((app.key_tail + 1u) % 4u);
+                taskEXIT_CRITICAL();
+                local_action(event);
+                hmi_handle_key(&app.hmi, event);
+            }
+
+            HmiSnapshot hmi_snapshot;
+            fill_hmi(&hmi_snapshot);
+            if (!hmi_render(&app.hmi, &display, &hmi_snapshot)) {
+                app.panel_ready = false;
+                smoke_panel_set_backlight(false);
+                app.backlight = false;
+            } else if (!app.backlight && !hmi_has_pending(&app.hmi)) {
+                smoke_panel_set_backlight(true);
+                app.backlight = true;
+            }
+        }
+        vTaskDelayUntil(&tick, pdMS_TO_TICKS(CHEN_HMI_PERIOD_MS));
+    }
+}
+
+static void telemetry_task(void *argument)
+{
+    (void)argument;
+    TickType_t tick = xTaskGetTickCount();
+    for (;;) {
+        heartbeat(3u, HAL_GetTick());
+        if (app.pc.write != NULL) {
+            Snapshot snap;
+            app_snapshot(&snap);
+            Frame frame = {0};
+            frame.type = MSG_STATUS_REPLY;
+            frame.length = (uint8_t)SNAPSHOT_STATUS_BYTES;
+            snapshot_encode_status(&snap, frame.payload);
+            uint8_t wire[PROTOCOL_FRAME_MAX];
+            const size_t size = protocol_encode(&frame, wire, sizeof(wire));
+            if (size != 0u && app.pc.write(app.pc.context, wire, (unsigned)size) != DEV_OK) {
+                taskENTER_CRITICAL();
+                ++app.snapshot.dropped_tx;
+                taskEXIT_CRITICAL();
+            }
+        }
+        vTaskDelayUntil(&tick, pdMS_TO_TICKS((TickType_t)app.params.value[PARAM_TELEMETRY_MS]));
+    }
+}
+
+static void diag_task(void *argument)
+{
+    (void)argument;
+    TickType_t tick = xTaskGetTickCount();
+    for (;;) {
+        const uint32_t now = HAL_GetTick();
+        heartbeat(4u, now);
+
+        uint16_t lowest = 0xFFFFu;
+        const TaskHandle_t handles[5] = {app.handle_control, app.handle_comm, app.handle_hmi,
+                                         app.handle_telemetry, app.handle_diag};
+        for (unsigned i = 0; i < 5u; ++i) {
+            if (handles[i] == NULL) continue;
+            const UBaseType_t free_words = uxTaskGetStackHighWaterMark(handles[i]);
+            if ((uint16_t)free_words < lowest) lowest = (uint16_t)free_words;
+        }
+        app.stack_min_free = lowest;
+
+        if (app.boot_healthy_ms == 0u && now > 5000u && app.health_mask == HEALTH_ALL) {
+            board_boot_mark_healthy();
+            app.boot_healthy_ms = now;
+        }
+        vTaskDelayUntil(&tick, pdMS_TO_TICKS(CHEN_DIAG_PERIOD_MS));
+    }
+}
+
+/* --------------------------------------------------------------------- init */
+
+bool app_init(const Devices *devices, bool panel_ready)
+{
+    memset(&app, 0, sizeof(app));
+    app.devices = *devices;
+    app.panel_ready = panel_ready;
+    if (panel_ready) {
+        hmi_init(&app.hmi);
+        app.backlight = true;
+    }
+
+    params_defaults(&app.params);
+    (void)param_store_load(&app.params);
+    apply_params();
+
+    safety_begin(&app.safety);
+    uint32_t boot_faults = 0u;
+    if ((board_reset_cause() & BOARD_RST_IWDG) != 0u ||
+        (board_reset_cause() & BOARD_RST_WWDG) != 0u) {
+        boot_faults |= FAULT_WATCHDOG;
+    }
+    if ((board_reset_cause() & BOARD_RST_FAULT) != 0u) boot_faults |= FAULT_DEVICE;
+    safety_note_boot_faults(&app.safety, boot_faults);
+
+    snapshot_clear(&app.snapshot);
+    app.snapshot.state = app.safety.state;
+    app.snapshot.faults = app.safety.faults;
+    app.snapshot.reset_cause = (uint8_t)board_reset_cause();
+    app.snapshot.boot_count = (uint16_t)board_boot_count();
+    app.snapshot.imu_ok = board_imu_ready();
+
+    app.pc = board_pc_transport();
+    app.pc_ready = board_pc_ready();
+    app.ble = board_ble_transport();
+    app.ble_ready = board_ble_ready();
+    debug_init(&app.debug, &app.params, &app.safety, &app.snapshot);
+
+    const bool outputs_off = app.devices.power == NULL ||
+                             app.devices.power(app.devices.context, false) == DEV_OK;
+    /* The ES self test only asserts the safe output state. Missing links, a
+     * missing IMU or an unplugged LCD are module-level conditions, not reasons to
+     * declare the whole board failed. */
+    safety_self_test(&app.safety, outputs_off);
+    app.snapshot.state = app.safety.state;
+    return outputs_off;
+}
+
+void app_start(void)
+{
+    app.handle_control = xTaskCreateStatic(control_task, "control", CHEN_STACK_CONTROL, NULL,
+                                           CHEN_PRIO_CONTROL, app.control_stack,
+                                           &app.control_tcb);
+    app.handle_comm = xTaskCreateStatic(comm_task, "comm", CHEN_STACK_COMM, NULL,
+                                        CHEN_PRIO_COMM, app.comm_stack, &app.comm_tcb);
+    app.handle_hmi = xTaskCreateStatic(hmi_task, "hmi", CHEN_STACK_HMI, NULL,
+                                       CHEN_PRIO_HMI, app.hmi_stack, &app.hmi_tcb);
+    app.handle_telemetry = xTaskCreateStatic(telemetry_task, "telemetry",
+                                             CHEN_STACK_TELEMETRY, NULL, CHEN_PRIO_TELEMETRY,
+                                             app.telemetry_stack, &app.telemetry_tcb);
+    app.handle_diag = xTaskCreateStatic(diag_task, "diag", CHEN_STACK_DIAG, NULL,
+                                        CHEN_PRIO_DIAG, app.diag_stack, &app.diag_tcb);
+    if (app.handle_control == NULL || app.handle_comm == NULL || app.handle_hmi == NULL ||
+        app.handle_telemetry == NULL || app.handle_diag == NULL) {
+        board_fatal();
+    }
+
+#if CHEN_FEATURE_IWDG
+    /* A watchdog that cannot start means a protection is missing. Real output is
+     * forbidden in that case instead of silently running unwatched. */
+    if (!board_iwdg_start(CHEN_IWDG_TIMEOUT_MS)) {
+        safety_note_boot_faults(&app.safety, FAULT_WATCHDOG);
+    }
+#endif
+}
