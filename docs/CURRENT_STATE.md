@@ -16,6 +16,7 @@ V1.5.0ES 台架工程已建立并完成软件侧开发：固件（SIM/ES 两配�
 | 构建基线 | `chn1608/rm_v_1_0` @ `bfddb31`（V1.5.0） |
 | 硬件依据 | V3.2（2026-12-13 勘误版） |
 | 本工程位置 | `C:\Users\33515\Desktop\rm_v_1_5_0es` |
+| 远程仓库 | https://github.com/chn1608/rm_v_1_5_0es（标签 `v1.5.0es`） |
 
 ## 2. 交付物
 
@@ -108,6 +109,7 @@ V3.2 勘误落实：
 | 主机单元测试 | `python Tools\build.py host` | 17 组用例 + SIM 契约通过 |
 | PC 协议用例 | `python -m unittest test_protocol test_vectors` | 15 项通过 |
 | 安卓协议向量 | 桌面 JVM 跑 `vectors.txt` | 5 条通过 |
+| 干净克隆复现 | `git clone` 后重跑 Keil/主机/PC/Java | 全部通过；Keil 0/0，镜像尺寸一致 |
 
 明细见 [`TEST_REPORT.md`](TEST_REPORT.md)。
 

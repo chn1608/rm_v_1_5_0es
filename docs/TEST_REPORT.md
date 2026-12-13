@@ -16,6 +16,7 @@ Python 3.14，JDK 17，Android build-tools 34.0.0 / android-35
 | HEX | Keil + fromelf | 209,588 B |
 | BIN | `fromelf --bin` | 74,496 B |
 | 安卓 APK | `powershell -File android\build.ps1` | 通过；`aapt2`：`com.chenbot.remote.es`，versionCode 1，versionName 1.5.0ES，targetSdk 35 |
+| **干净克隆复现** | `git clone https://github.com/chn1608/rm_v_1_5_0es` 后重跑以上全部 | Keil 0/0（Code 63324 / RO 10968 / RW 204 / ZI 25292）、主机测试、PC 15 项、Java 5 向量全部通过；hex/apk 哈希与交付物一致 |
 
 ## 2. 主机单元测试（GCC，`python Tools\build.py host`）
 

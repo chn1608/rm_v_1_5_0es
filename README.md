@@ -8,6 +8,7 @@ V1.5.0 为软件基线、以 V3.2 硬件勘误为依据、针对「缺少 MC02 X
 - **当前状态入口：[`docs/CURRENT_STATE.md`](docs/CURRENT_STATE.md)**
 - **硬件依据：[`hardware/V3.2_hardware_plan.md`](hardware/V3.2_hardware_plan.md)**
 - **软件基线来源：`chn1608/rm_v_1_0` @ `bfddb31`（V1.5.0）**
+- **本工程仓库：https://github.com/chn1608/rm_v_1_5_0es**（标签 `v1.5.0es`）
 
 ## 目录
 
